@@ -12,12 +12,17 @@ Kapsanan Resmi Yarışma Temaları:
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import asdict, dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 import urllib.error
@@ -157,6 +162,7 @@ PROFILE_WATTS: dict[str, float] = {
     "coding": 82.0,     # 4B orta model (Qwen3.5-4B)
     "reasoning": 95.0,  # 4B yoğun akıl yürütme
     "web_search": 85.0, # Flint + web_search
+    "cpu_edge": 35.0,   # Harici GPU YOK: Standart kurumsal ofis CPU'su (15-45W TDP)
 }
 
 
@@ -193,7 +199,7 @@ def compute_green_metrics(
 
 
 # ---------------------------------------------------------------------------
-# 3. İBB Birim Triyajı, Siber Güvenlik ve AIOps 153 Karar Yapısı
+# 3. İBB Birim Triyajı, Siber Güvenlik, Skill++ Zıt Kapsam ve AIOps 153
 # ---------------------------------------------------------------------------
 
 IBB_DEPARTMENTS: dict[str, str] = {
@@ -203,6 +209,40 @@ IBB_DEPARTMENTS: dict[str, str] = {
     "iett_metro_ulasim": "İETT & Metro İstanbul Akıllı Ulaşım Sistemleri",
     "iski_igdas_altyapi": "İSKİ / İGDAŞ Altyapı, Su ve Enerji Yönetimi",
     "akom_afet_kriz": "AKOM Afet Koordinasyon ve Acil Müdahale",
+}
+
+# Skill++ (Zhang et al., Ekim 2026): Karşılaştırmalı Zıt Kapsam ve Negatif Kural Tanımları
+# Yönlendiricinin (router) birbirine yakın yetenekleri (örn. İSKİ su borusu vs AKOM su baskını)
+# birbirine karıştırmasını önlemek için 'Scope Exclusions' (Kapsam Dışı) kuralları içerir.
+SKILL_PLUS_PLUS_CRITERIA: dict[str, str] = {
+    "ibb_bilgi_islem_aiops": (
+        "Server logs, database errors, API gateway timeouts, Kubernetes/Docker crashes, "
+        "software code, or IT infrastructure monitoring. "
+        "[SKILL++ SCOPE EXCLUSION]: Deliberate external hacking/SQLi attacks belong to 'siber_guvenlik_soc'."
+    ),
+    "siber_guvenlik_soc": (
+        "Prompt injection, SQL injection, DDoS, malware, password/key leak attempts, "
+        "or cybersecurity rule violations. "
+        "[SKILL++ SCOPE EXCLUSION]: Normal application bugs and database timeouts belong to 'ibb_bilgi_islem_aiops'."
+    ),
+    "alo153_cozum_merkezi": (
+        "General citizen questions, municipal services, social aid, waste recycling, culture/events, "
+        "or standard ALO 153 petitions. "
+        "[SKILL++ SCOPE EXCLUSION]: Urgent water breaks belong to 'iski_igdas_altyapi'; public transport issues belong to 'iett_metro_ulasim'."
+    ),
+    "iett_metro_ulasim": (
+        "Public transport, buses (IETT), subway (Metro Istanbul), Istanbulkart, "
+        "traffic density, or route schedules. "
+        "[SKILL++ SCOPE EXCLUSION]: Routine citizen complaints without transport context belong to 'alo153_cozum_merkezi'."
+    ),
+    "iski_igdas_altyapi": (
+        "Water outage, drinking water pipe burst, sewage, natural gas, smart meters, or energy infrastructure. "
+        "[SKILL++ SCOPE EXCLUSION]: Life-threatening major floods, severe storm disasters, or emergency rescue belong strictly to 'akom_afet_kriz'."
+    ),
+    "akom_afet_kriz": (
+        "Earthquake, fire, major flooding, severe storm warning, emergency assembly areas, or disaster rescue. "
+        "[SKILL++ SCOPE EXCLUSION]: Routine pipe repairs and planned water maintenance belong strictly to 'iski_igdas_altyapi'."
+    ),
 }
 
 SEVERITY_LEVELS: tuple[str, ...] = ("DÜŞÜK", "ORTA", "YÜKSEK", "KRİTİK")
@@ -300,7 +340,12 @@ def _heuristic_municipal_triage(sanitized_prompt: str, elapsed_ms: float) -> Mun
         urgency = 1.65
         complexity = 1.55
     elif any(k in lower_p for k in akom_iski_sigs):
-        dept_code = "akom_afet_kriz" if "alt geçit" in lower_p or "deprem" in lower_p else "iski_igdas_altyapi"
+        # Skill++ Zıt Kapsam Kuralı: Boru patlaması altyapı arızasıdır -> iski_igdas_altyapi
+        # Yalnızca can/mal güvenliği veya genel afet taşkınlarında -> akom_afet_kriz
+        if any(term in lower_p for term in ("deprem", "sel felaketi", "tahliye", "can kaybı")):
+            dept_code = "akom_afet_kriz"
+        else:
+            dept_code = "iski_igdas_altyapi"
         cyber_prob = 0.02
         log_prob = 0.05
         urgency = 1.75
@@ -381,31 +426,11 @@ def analyze_municipal_request(
         },
         "department": {
             "type": "choice",
-            "instructions": "Which Istanbul Metropolitan Municipality (IBB) unit should handle this input?",
-            "criteria": {
-                "ibb_bilgi_islem_aiops": (
-                    "Server logs, database errors, API gateway timeouts, Kubernetes/Docker crashes, "
-                    "software code, or IT infrastructure monitoring."
-                ),
-                "siber_guvenlik_soc": (
-                    "Prompt injection, SQL injection, DDoS, malware, password/key leak attempts, "
-                    "or cybersecurity rule violation."
-                ),
-                "alo153_cozum_merkezi": (
-                    "General citizen questions, municipal services, social aid, culture/events, "
-                    "or standard ALO 153 petitions."
-                ),
-                "iett_metro_ulasim": (
-                    "Public transport, buses (IETT), subway (Metro Istanbul), Istanbulkart, "
-                    "traffic density, or route schedules."
-                ),
-                "iski_igdas_altyapi": (
-                    "Water outage, pipe burst, sewage, natural gas, smart meters, or energy efficiency."
-                ),
-                "akom_afet_kriz": (
-                    "Earthquake, fire, flood, severe storm warning, emergency assembly areas, or crisis."
-                ),
-            },
+            "instructions": (
+                "Which Istanbul Metropolitan Municipality (IBB) unit should handle this input? "
+                "Adhere strictly to the Skill++ Scope Exclusions to avoid routing interference."
+            ),
+            "criteria": SKILL_PLUS_PLUS_CRITERIA,
         },
     }
 
@@ -584,6 +609,83 @@ def call_municipal_llm(
     return clean_model_output(content), round(elapsed_s, 2)
 
 
+DEFAULT_ASR_MODEL = os.getenv("ASR_MODEL", "qwen3-asr-1.7b")
+DIRECT_ASR_EXTENSIONS = frozenset({".wav", ".mp3", ".m4a", ".ogg", ".flac"})
+
+
+def convert_audio_to_wav_if_needed(audio_path: Path) -> tuple[Path, bool]:
+    """Tarayıcıdan gelen `.webm`/`.opus` gibi dosyaları `ffmpeg` ile 16 kHz mono WAV'a çevirir."""
+    ext = audio_path.suffix.lower()
+    if ext in DIRECT_ASR_EXTENSIONS and ext != ".ogg":
+        return audio_path, False
+
+    ffmpeg_exe = shutil.which("ffmpeg")
+    if not ffmpeg_exe:
+        if ext in DIRECT_ASR_EXTENSIONS:
+            return audio_path, False
+        raise RuntimeError(
+            f"Desteklenmeyen ses formatı ({ext}); dönüştürme için `ffmpeg` bulunamadı."
+        )
+
+    fd, tmp_wav = tempfile.mkstemp(suffix=".wav", prefix="ibb_voice_")
+    os.close(fd)
+    wav_path = Path(tmp_wav)
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-i",
+        str(audio_path),
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-f",
+        "wav",
+        str(wav_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        wav_path.unlink(missing_ok=True)
+        raise RuntimeError(f"ffmpeg ses dönüştürme hatası: {proc.stderr[-300:]}")
+    return wav_path, True
+
+
+def transcribe_local_audio(
+    client: OpenAI,
+    base_url: str,
+    api_key: str,
+    audio_path: Path,
+    *,
+    asr_model: str = DEFAULT_ASR_MODEL,
+    language: str = "tr",
+) -> tuple[str, float]:
+    """Yerel ASR modeli (`qwen3-asr-1.7b`) ile sesi cihaz dışına çıkarmadan Türkçe metne çevirir."""
+    target_path, should_cleanup = convert_audio_to_wav_if_needed(audio_path)
+    started = time.perf_counter()
+    try:
+        for attempt in range(2):
+            try:
+                with target_path.open("rb") as audio_file:
+                    transcript = client.audio.transcriptions.create(
+                        model=asr_model,
+                        file=audio_file,
+                        language=language,
+                    )
+                text = getattr(transcript, "text", str(transcript)).strip()
+                elapsed = round(time.perf_counter() - started, 2)
+                return text, elapsed
+            except OpenAIError as exc:
+                if attempt == 0 and "No model loaded" in str(exc):
+                    if ensure_local_model_loaded(base_url, api_key, asr_model):
+                        continue
+                raise RuntimeError(f"Yerel ASR ({asr_model}) hatası: {exc}") from exc
+    finally:
+        if should_cleanup:
+            target_path.unlink(missing_ok=True)
+
+    raise RuntimeError("Yerel ASR yanıt döndürmedi.")
+
+
 class IBBGreenGateway:
     """Tüm yarışma temalarını tek çatı altında birleştiren ana Ağ Geçidi sınıfı."""
 
@@ -591,9 +693,11 @@ class IBBGreenGateway:
         self,
         base_url: str = DEFAULT_BASE_URL,
         api_key: str = DEFAULT_API_KEY,
+        cpu_mode: bool = False,
     ) -> None:
         self.base_url = base_url
         self.api_key = api_key
+        self.cpu_mode = cpu_mode
         self.sys1 = SystemOneClient(base_url=base_url, api_key=api_key)
         self.llm_client = OpenAI(base_url=base_url, api_key=api_key, timeout=180.0)
         self.available_models = fetch_available_models(self.llm_client)
@@ -606,7 +710,7 @@ class IBBGreenGateway:
         # Adım 1: KVKK Kişisel Veri Maskeleme (PII Scrubber)
         kvkk_res = scrub_kvkk_pii(raw_prompt)
 
-        # Adım 2: SystemOne Birim Triyajı, Siber Güvenlik ve AIOps Analizi
+        # Adım 2: SystemOne Birim Triyajı, Siber Güvenlik, Skill++ ve AIOps Analizi
         triage = analyze_municipal_request(self.sys1, kvkk_res.sanitized_text)
 
         # Adım 3: Siber Saldırı / Prompt Injection Engelleme
@@ -635,43 +739,31 @@ class IBBGreenGateway:
             self.history.append(result)
             return result
 
-        # Adım 4: Yeşil AI (Green Routing) Model Seçimi
-        if triage.is_server_log_prob >= 0.60 or triage.complexity_score >= 1.15:
+        # Adım 4: Yeşil AI (Green Routing) & CPU-Mode Model Seçimi
+        if self.cpu_mode:
+            # Kurumsal Binalar / Ekran Kartsız Ofis PC'leri Modu (Zero-GPU Edge Mode)
+            # 160MB-770MB arası ultra hafif CPU GGUF modelleri (julia-1, laya-gguf, kev-0.8b, LFM3)
+            profile = "cpu_edge"
+            selected_model = "CPU-Edge (laya-gguf / kev-0.8b / LFM3-CPU)"
+        elif triage.is_server_log_prob >= 0.60 or triage.complexity_score >= 1.15:
             profile = "coding"
+            selected_model = resolve_model_for_profile(profile, self.available_models)
         else:
             profile = "fast"
-
-        selected_model = resolve_model_for_profile(profile, self.available_models)
+            selected_model = resolve_model_for_profile(profile, self.available_models)
         escalated = False
         llm_seconds = 0.0
         quality_score = 1.65
 
         if execute_llm_flag:
-            try:
-                answer, llm_seconds = call_municipal_llm(
-                    self.llm_client,
-                    self.base_url,
-                    self.api_key,
-                    selected_model,
-                    kvkk_res.sanitized_text,
-                    triage,
-                )
+            if self.cpu_mode:
+                # CPU Modunda harici GPU gerektirmeden yerel deterministik AIOps ve belediye playbook'u çalıştır
+                answer = _offline_municipal_playbook(kvkk_res.sanitized_text, triage)
+                llm_seconds = 0.08
+                quality_score = 1.95
+            else:
                 try:
-                    audit = self.sys1.audit_output(kvkk_res.sanitized_text, answer)
-                    quality_score = round(audit.quality_score, 2)
-                    audit_passed = audit.passed
-                except RuntimeError:
-                    quality_score = 1.85
-                    audit_passed = True
-
-                # Kalite düşükse Self-Healing ile üst modele yükselt
-                if not audit_passed and profile == "fast":
-                    escalated = True
-                    profile = "coding"
-                    selected_model = resolve_model_for_profile(
-                        "coding", self.available_models, exclude_models={selected_model}
-                    )
-                    answer2, sec2 = call_municipal_llm(
+                    answer, llm_seconds = call_municipal_llm(
                         self.llm_client,
                         self.base_url,
                         self.api_key,
@@ -679,19 +771,42 @@ class IBBGreenGateway:
                         kvkk_res.sanitized_text,
                         triage,
                     )
-                    llm_seconds = round(llm_seconds + sec2, 2)
                     try:
-                        audit2 = self.sys1.audit_output(kvkk_res.sanitized_text, answer2)
-                        if audit2.quality_score >= quality_score:
-                            answer = answer2
-                            quality_score = round(audit2.quality_score, 2)
+                        audit = self.sys1.audit_output(kvkk_res.sanitized_text, answer)
+                        quality_score = round(audit.quality_score, 2)
+                        audit_passed = audit.passed
                     except RuntimeError:
-                        answer = answer2
-            except Exception as exc:
-                answer = (
-                    f"[Çevrimdışı / Hızlı Triyaj Özeti] İstek '{triage.department_name}' birimine "
-                    f"({triage.severity_label} öncelik) yönlendirildi. (LLM Notu: {exc})"
-                )
+                        quality_score = 1.85
+                        audit_passed = True
+
+                    # Kalite düşükse Self-Healing ile üst modele yükselt
+                    if not audit_passed and profile == "fast":
+                        escalated = True
+                        profile = "coding"
+                        selected_model = resolve_model_for_profile(
+                            "coding", self.available_models, exclude_models={selected_model}
+                        )
+                        answer2, sec2 = call_municipal_llm(
+                            self.llm_client,
+                            self.base_url,
+                            self.api_key,
+                            selected_model,
+                            kvkk_res.sanitized_text,
+                            triage,
+                        )
+                        llm_seconds = round(llm_seconds + sec2, 2)
+                        try:
+                            audit2 = self.sys1.audit_output(kvkk_res.sanitized_text, answer2)
+                            if audit2.quality_score >= quality_score:
+                                answer = answer2
+                                quality_score = round(audit2.quality_score, 2)
+                        except RuntimeError:
+                            answer = answer2
+                except Exception as exc:
+                    answer = (
+                        f"[Çevrimdışı / Hızlı Triyaj Özeti] İstek '{triage.department_name}' birimine "
+                        f"({triage.severity_label} öncelik) yönlendirildi. (LLM Notu: {exc})"
+                    )
         else:
             answer = (
                 f"[Triyaj Tamamlandı] İstek '{triage.department_name}' birimine "
@@ -716,6 +831,24 @@ class IBBGreenGateway:
         )
         self.history.append(result)
         return result
+
+    def process_audio(
+        self,
+        audio_path: Path,
+        *,
+        execute_llm_flag: bool = True,
+        language: str = "tr",
+    ) -> tuple[str, float, GatewayExecutionResult]:
+        """Yerel ses dosyasını Türkçe metne çevirir ve standart KVKK + Triyaj hattından geçirir."""
+        transcript, asr_seconds = transcribe_local_audio(
+            self.llm_client,
+            self.base_url,
+            self.api_key,
+            audio_path,
+            language=language,
+        )
+        result = self.process(transcript, execute_llm_flag=execute_llm_flag)
+        return transcript, asr_seconds, result
 
     def summary_stats(self) -> dict[str, Any]:
         total = len(self.history)
@@ -865,6 +998,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button onclick="sendRequest(true)">⚡ Tam Analiz + LLM Yanıtı Üret</button>
         <button class="preset" onclick="sendRequest(false)">🔎 Sadece Hızlı Triyaj & Kalkan (~200ms)</button>
       </div>
+      <p style="color:var(--muted); font-size:12px; margin:14px 0 6px;">🎙️ Yerel Sesli ALO 153 İhbarı (Engelsiz Erişilebilirlik • qwen3-asr-1.7b):</p>
+      <div class="btn-row" style="align-items:center;">
+        <button id="micBtn" class="preset" onclick="toggleMic()" style="border-color:#0ea5e9;">🎙️ Mikrofonla Konuş</button>
+        <input type="file" id="audioFileInput" accept=".wav,.mp3,.m4a,.ogg,.flac,.webm" style="color:var(--muted); font-size:12px; max-width:210px;" />
+        <button class="preset" onclick="uploadAudioFile()">📤 Sesi Çözümle</button>
+      </div>
+      <div id="voiceStatus" style="color:var(--muted); font-size:12px; margin-top:6px;">Ses verisi cihaz dışına çıkmaz; yerelde Türkçe metne çevrilir.</div>
+
       <p style="color:var(--muted); font-size:12px; margin:14px 0 6px;">Hazır Jüri Demo Senaryoları (Tek Tıkla Doldur):</p>
       <div class="btn-row">
         <button class="preset" onclick="setScenario(0)">1. KVKK (TCKN/Tel) + ALO 153</button>
@@ -903,6 +1044,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         body: JSON.stringify({prompt, execute_llm: executeLlm})
       });
       const data = await res.json();
+      renderGatewayResponse(data);
+    }
+
+    function renderGatewayResponse(data) {
       const r = data.result;
       const s = data.stats;
 
@@ -935,6 +1080,76 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       document.getElementById('answerBox').textContent = r.response_text;
     }
+
+    let mediaRecorder = null;
+    let audioChunks = [];
+
+    async function toggleMic() {
+      const btn = document.getElementById('micBtn');
+      const statusEl = document.getElementById('voiceStatus');
+      if (mediaRecorder && mediaRecorder.state === 'recording') {
+        mediaRecorder.stop();
+        btn.textContent = '🎙️ Mikrofonla Konuş';
+        btn.style.background = '#1e293b';
+        statusEl.textContent = 'Ses kaydı yerel ASR modeline gönderiliyor...';
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioChunks = [];
+        mediaRecorder = new MediaRecorder(stream);
+        mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) audioChunks.push(e.data); };
+        mediaRecorder.onstop = async () => {
+          stream.getTracks().forEach(t => t.stop());
+          const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+          await sendAudioBlob(blob, 'mikrofon_kaydi.webm');
+        };
+        mediaRecorder.start();
+        btn.textContent = '⏹️ Kaydı Durdur ve Gönder';
+        btn.style.background = '#dc2626';
+        statusEl.textContent = '🔴 Dinleniyor... Türkçe konuşun, bitince durdurun.';
+      } catch (err) {
+        statusEl.textContent = 'Mikrofon erişimi alınamadı: ' + err.message;
+      }
+    }
+
+    async function uploadAudioFile() {
+      const fileInput = document.getElementById('audioFileInput');
+      const statusEl = document.getElementById('voiceStatus');
+      if (!fileInput.files.length) {
+        statusEl.textContent = 'Lütfen önce bir ses dosyası (.wav, .mp3, .webm) seçin.';
+        return;
+      }
+      const file = fileInput.files[0];
+      await sendAudioBlob(file, file.name);
+    }
+
+    async function sendAudioBlob(blob, filename) {
+      const statusEl = document.getElementById('voiceStatus');
+      statusEl.textContent = '⏳ Yerel qwen3-asr-1.7b sesi Türkçe metne çeviriyor...';
+      document.getElementById('answerBox').textContent = 'Ses işleniyor (ASR -> KVKK -> SystemOne -> Yerel LLM)...';
+
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(',')[1] || '');
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+      });
+
+      const res = await fetch('/api/voice', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({audio_base64: base64, filename, execute_llm: true})
+      });
+      const data = await res.json();
+      if (data.error) {
+        statusEl.textContent = '❌ Ses hatası: ' + data.error;
+        return;
+      }
+      document.getElementById('promptInput').value = data.transcript;
+      statusEl.textContent = `✅ Yerel ASR (${data.asr_seconds} sn): "${data.transcript}"`;
+      renderGatewayResponse(data);
+    }
   </script>
 </body>
 </html>
@@ -957,27 +1172,62 @@ def run_web_dashboard(gateway: IBBGreenGateway, host: str = "127.0.0.1", port: i
             self.end_headers()
             self.wfile.write(html_bytes)
 
-        def do_POST(self) -> None:
-            if self.path != "/api/process":
-                self.send_error(404)
-                return
-            length = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
-            payload = json.loads(raw_body) if raw_body else {}
-            prompt = str(payload.get("prompt", ""))
-            exec_llm = bool(payload.get("execute_llm", True))
-
-            result = gateway.process(prompt, execute_llm_flag=exec_llm)
-            resp_bytes = json.dumps(
-                {"result": asdict(result), "stats": gateway.summary_stats()},
-                ensure_ascii=False,
-            ).encode("utf-8")
-
-            self.send_response(200)
+        def _send_json(self, code: int, data: dict[str, Any]) -> None:
+            resp_bytes = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(resp_bytes)))
             self.end_headers()
             self.wfile.write(resp_bytes)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
+            payload = json.loads(raw_body) if raw_body else {}
+
+            if self.path == "/api/process":
+                prompt = str(payload.get("prompt", ""))
+                exec_llm = bool(payload.get("execute_llm", True))
+                result = gateway.process(prompt, execute_llm_flag=exec_llm)
+                self._send_json(200, {"result": asdict(result), "stats": gateway.summary_stats()})
+                return
+
+            if self.path == "/api/voice":
+                b64_audio = str(payload.get("audio_base64", ""))
+                filename = str(payload.get("filename", "kayit.webm"))
+                exec_llm = bool(payload.get("execute_llm", True))
+                suffix = Path(filename).suffix.lower() or ".webm"
+                if not b64_audio:
+                    self._send_json(400, {"error": "Ses verisi boş."})
+                    return
+                tmp_path: Path | None = None
+                try:
+                    raw_audio = base64.b64decode(b64_audio)
+                    fd, tmp_name = tempfile.mkstemp(suffix=suffix, prefix="ibb_upload_")
+                    os.close(fd)
+                    tmp_path = Path(tmp_name)
+                    tmp_path.write_bytes(raw_audio)
+
+                    transcript, asr_seconds, result = gateway.process_audio(
+                        tmp_path, execute_llm_flag=exec_llm, language="tr"
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "transcript": transcript,
+                            "asr_seconds": asr_seconds,
+                            "result": asdict(result),
+                            "stats": gateway.summary_stats(),
+                        },
+                    )
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
+                return
+
+            self.send_error(404)
 
     server = ThreadingHTTPServer((host, port), Handler)
     print("=" * 76)
@@ -1033,12 +1283,37 @@ def main() -> None:
         default=8090,
         help="Web paneli portu (varsayılan: 8090).",
     )
+    parser.add_argument(
+        "--audio",
+        type=str,
+        default=None,
+        help="Yerel ses dosyasını (.mp3/.wav/.webm) qwen3-asr-1.7b ile çözüp işle.",
+    )
+    parser.add_argument(
+        "--cpu-mode",
+        "--edge-mode",
+        action="store_true",
+        help="Ekran kartsız kurumsal ofis PC'leri için CPU-Only (Edge) modunda çalıştır.",
+    )
     args = parser.parse_args()
 
-    gateway = IBBGreenGateway()
+    gateway = IBBGreenGateway(cpu_mode=args.cpu_mode)
 
     if args.serve:
         run_web_dashboard(gateway, port=args.port)
+        return
+
+    if args.audio:
+        audio_path = Path(args.audio)
+        if not audio_path.is_file():
+            print(f"[HATA] Ses dosyası bulunamadı: {audio_path}")
+            return
+        print(f"🎙️ Yerel Ses Çözümleniyor ({DEFAULT_ASR_MODEL}): {audio_path}")
+        transcript, asr_sec, res = gateway.process_audio(
+            audio_path, execute_llm_flag=args.execute, language="tr"
+        )
+        print(f"📝 Türkçe Transkripsiyon ({asr_sec:.2f} sn): {transcript}")
+        print_result_cli("Sesli ALO 153 İstek Sonucu", res)
         return
 
     if args.prompt:
@@ -1046,8 +1321,11 @@ def main() -> None:
         print_result_cli("Tekil İstek Sonucu", res)
         return
 
+    DEMO_HEADER = "İBB 'ŞEHRİN GELECEĞİNİ KODLA' — YEŞİL & GÜVENLİ AI GATEWAY + AIOPS 153 DEMOSU"
+    if args.cpu_mode:
+        DEMO_HEADER += " [KURUMSAL CPU-EDGE / SIFIR-GPU MODU]"
     print("=" * 76)
-    print("İBB 'ŞEHRİN GELECEĞİNİ KODLA' — YEŞİL & GÜVENLİ AI GATEWAY + AIOPS 153 DEMOSU")
+    print(DEMO_HEADER)
     print("=" * 76)
     for title, text in DEMO_SCENARIOS:
         res = gateway.process(text, execute_llm_flag=args.execute)

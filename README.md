@@ -90,7 +90,9 @@ uv run python embedding_test.py
 
 # İBB "Şehrin Geleceğini Kodla" — Yeşil & Güvenli AI Gateway + AIOps 153
 uv run python ibb_ai_gateway.py --execute
-uv run python ibb_ai_gateway.py --serve
+uv run python ibb_ai_gateway.py --execute --cpu-mode    # Harici GPU'suz kurumsal ofis PC'leri (Zero-GPU Edge Mode)
+uv run python ibb_ai_gateway.py --audio evrimagaci.mp3 --execute   # Yerel Türkçe Ses (qwen3-asr-1.7b) + Triyaj
+uv run python ibb_ai_gateway.py --serve                # Canlı web kontrol paneli (http://127.0.0.1:8090)
 
 # Testler
 uv run python -m unittest discover -s tests -v

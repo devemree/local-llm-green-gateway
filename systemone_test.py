@@ -23,7 +23,7 @@ _env_key = os.getenv("UNSLOTH_API_KEY", "").strip()
 DEFAULT_API_KEY = (
     _env_key
     if _env_key and _env_key != "not-needed"
-    else "sk-unsloth-f47676a2cd83f89a3b1644bad7a04b0a"
+    else "sk-unsloth-cb7af47cee3873482670e376602c21c3"
 )
 DEFAULT_MODEL = os.getenv("SYSTEMONE_MODEL", "jev-latest")
 TIMEOUT = float(os.getenv("UNSLOTH_TIMEOUT", "300"))
